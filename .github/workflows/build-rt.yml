@@ -9,7 +9,11 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - uses: actions/checkout@v4
@@ -17,24 +21,83 @@ jobs:
           submodules: recursive
 
       - uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
 
-      - name: Fetch NVIDIA SDKs
-        shell: pwsh
+      - name: Download NVIDIA dependencies
         run: |
-          git submodule update --init --recursive
           if (!(Test-Path "sdk/NRD/CMakeLists.txt")) {
-            git clone --recursive https://github.com/NVIDIA-RTX/NRD sdk/NRD
-            if ($LASTEXITCODE -ne 0) { exit 1 }
-          }
-          if (!(Test-Path "sdk/SHARC/include")) {
-            git clone --recursive https://github.com/NVIDIA-RTX/SHARC sdk/SHARC
+            git clone --recursive https://github.com/NVIDIA-RTX/NRD.git sdk/NRD
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
 
-      - name: Configure NVIDIA NRD
+          if (!(Test-Path "sdk/SHARC/include")) {
+            git clone --recursive https://github.com/NVIDIA-RTX/SHARC.git sdk/SHARC
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+      - name: Download upscaling SDKs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $dlss = "src/3rd party/NVIDIA-DLSS"
+
+          if (!(Test-Path "$dlss/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")) {
+            $tmp = "$env:RUNNER_TEMP/DLSS"
+            git clone --depth 1 --branch v310.9.16 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git "$tmp"
+            git -C "$tmp" sparse-checkout set --no-cone /include/ /lib/Windows_x86_64/ /LICENSE.txt
+            New-Item -ItemType Directory -Force $dlss
+            Copy-Item "$tmp/include", "$tmp/lib", "$tmp/LICENSE.txt" $dlss -Recurse -Force
+          }
+
+          $xess = "src/3rd party/Intel-XeSS"
+
+          if (!(Test-Path "$xess/lib/libxess.lib")) {
+            $tmp = "$env:RUNNER_TEMP/XeSS"
+            git clone --depth 1 --branch v3.0.2 --filter=blob:none --sparse https://github.com/intel/xess.git "$tmp"
+            git -C "$tmp" sparse-checkout set --no-cone /inc/ /lib/ /bin/ /LICENSE.txt
+            New-Item -ItemType Directory -Force $xess
+            Copy-Item "$tmp/inc", "$tmp/lib", "$tmp/bin", "$tmp/LICENSE.txt" $xess -Recurse -Force
+          }
+
+      - name: Compile AMD FSR shaders
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $fsr = "src/3rd party/FidelityFX-FSR3"
+          $sdk = "$env:RUNNER_TEMP/ffx-sdk"
+
+          powershell -ExecutionPolicy Bypass -File "$fsr/compile_shaders.ps1"
+
+          git clone --depth 1 --branch v1.1.4 --filter=blob:none --sparse https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git "$sdk"
+
+          git -C "$sdk" sparse-checkout set --no-cone /sdk/tools/binary_store/
+
+          $compiler = "$sdk/sdk/tools/binary_store/FidelityFX_SC.exe"
+
+          if (!(Test-Path $compiler)) {
+            throw "FidelityFX compiler missing"
+          }
+
+          powershell -ExecutionPolicy Bypass -File "$fsr/compile_shaders_dx12.ps1" -Compiler "$compiler"
+
+          $headers = @(
+            "ffx_frameinterpolation_reconstruct_and_dilate_pass_permutations.h",
+            "ffx_opticalflow_compute_luminance_pyramid_pass_permutations.h"
+          )
+
+          foreach ($header in $headers) {
+            $file = Get-ChildItem . -Recurse -File -Filter $header | Where-Object Length -gt 0 | Select-Object -First 1
+            if (!$file) {
+              throw "Missing generated header: $header"
+            }
+            Write-Host "Verified: $($file.FullName)"
+          }
+
+      - name: Configure NRD
         run: >
           cmake -S sdk/NRD -B _build/nrd
-          -G "Visual Studio 17 2022" -A x64
+          -G "Visual Studio 17 2022"
+          -A x64
           -DNRD_STATIC_LIBRARY=ON
           -DNRD_NRI=OFF
           -DNRD_EMBEDS_DXIL_SHADERS=ON
@@ -44,10 +107,10 @@ jobs:
           -DNRD_ROUGHNESS_ENCODING=1
           -DNRD_SUPPORTS_CHECKERBOARD=OFF
 
-      - name: Compile NVIDIA NRD
+      - name: Build NRD
         run: cmake --build _build/nrd --config Release --target NRD
 
-      - name: Compile DX12 engine
+      - name: Build neXt-Ray RT DX12
         run: >
           msbuild src/engine-vs2022.sln
           /t:xrEngineDX12
@@ -55,20 +118,50 @@ jobs:
           /p:Platform=x64
           /m:2
 
-      - name: Package engine and shaders
-        shell: pwsh
+      - name: Package
         run: |
+          $exe = "_build/_game/bin_dbg/AnomalyDX12AVX.exe"
+
+          if (!(Test-Path $exe)) {
+            throw "DX12 executable was not compiled"
+          }
+
           New-Item -ItemType Directory -Force package/bin/rtx
-          Copy-Item "_build/_game/bin_dbg/AnomalyDX12AVX.exe" package/bin/
+
+          Copy-Item $exe package/bin/
           Copy-Item "src/Layers/xrRenderPC_R4/rtx/*.hlsl*" package/bin/rtx/
           Copy-Item "sdk/NRD/Shaders/NRD.hlsli" package/bin/rtx/
           Copy-Item "sdk/SHARC/include/*.h" package/bin/rtx/
-          $config = Get-ChildItem _build/nrd,sdk/NRD -Recurse -Filter NRDConfig.hlsli | Select-Object -First 1
-          if (!$config) { throw "NRDConfig.hlsli not found" }
+
+          $config = Get-ChildItem _build/nrd,sdk/NRD -Recurse -File -Filter NRDConfig.hlsli | Select-Object -First 1
+
+          if (!$config) {
+            throw "NRDConfig.hlsli missing"
+          }
+
           Copy-Item $config.FullName package/bin/rtx/
+
+          $dxc = "${env:ProgramFiles(x86)}/Windows Kits/10/bin/10.0.26100.0/x64"
+
+          foreach ($dll in @("dxcompiler.dll","dxil.dll")) {
+            if (Test-Path "$dxc/$dll") {
+              Copy-Item "$dxc/$dll" package/bin/
+            } else {
+              Write-Warning "Install $dll separately"
+            }
+          }
+
+          $dlss = "src/3rd party/NVIDIA-DLSS/lib/Windows_x86_64/rel"
+
+          foreach ($dll in @("nvngx_dlss.dll","nvngx_dlssd.dll")) {
+            if (Test-Path "$dlss/$dll") {
+              Copy-Item "$dlss/$dll" package/bin/
+            }
+          }
+
           Copy-Item gamedata package/ -Recurse
 
-      - name: Upload compiled files
+      - name: Upload compiled engine
         uses: actions/upload-artifact@v4
         with:
           name: neXt-Ray-RT-DX12
