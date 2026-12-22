@@ -1,0 +1,62 @@
+name: Build neXt-Ray RT
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Configure NVIDIA NRD
+        run: >
+          cmake -S sdk/NRD -B _build/nrd
+          -G "Visual Studio 17 2022" -A x64
+          -DNRD_STATIC_LIBRARY=ON
+          -DNRD_NRI=OFF
+          -DNRD_EMBEDS_DXIL_SHADERS=ON
+          -DNRD_EMBEDS_SPIRV_SHADERS=OFF
+          -DNRD_EMBEDS_DXBC_SHADERS=OFF
+          -DNRD_NORMAL_ENCODING=2
+          -DNRD_ROUGHNESS_ENCODING=1
+          -DNRD_SUPPORTS_CHECKERBOARD=OFF
+
+      - name: Compile NVIDIA NRD
+        run: cmake --build _build/nrd --config Release --target NRD
+
+      - name: Compile DX12 engine
+        run: >
+          msbuild src/engine-vs2022.sln
+          /t:xrEngineDX12
+          /p:Configuration=DX11-AVX
+          /p:Platform=x64
+          /m:2
+
+      - name: Package engine and shaders
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package/bin/rtx
+          Copy-Item "_build/_game/bin_dbg/AnomalyDX12AVX.exe" package/bin/
+          Copy-Item "src/Layers/xrRenderPC_R4/rtx/*.hlsl*" package/bin/rtx/
+          Copy-Item "sdk/NRD/Shaders/NRD.hlsli" package/bin/rtx/
+          Copy-Item "sdk/SHARC/include/*.h" package/bin/rtx/
+          $config = Get-ChildItem _build/nrd,sdk/NRD -Recurse -Filter NRDConfig.hlsli | Select-Object -First 1
+          if (!$config) { throw "NRDConfig.hlsli not found" }
+          Copy-Item $config.FullName package/bin/rtx/
+          Copy-Item gamedata package/ -Recurse
+
+      - name: Upload compiled files
+        uses: actions/upload-artifact@v4
+        with:
+          name: neXt-Ray-RT-DX12
+          path: package/
+          if-no-files-found: error
